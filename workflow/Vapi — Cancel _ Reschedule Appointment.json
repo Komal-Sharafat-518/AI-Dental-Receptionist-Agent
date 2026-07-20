@@ -1,0 +1,555 @@
+{
+  "name": "Vapi — Cancel / Reschedule Appointment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi-cancel-reschedule",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "9ad713c5-f07c-4d30-834f-8f0fb431540f",
+      "name": "Vapi Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "b625a878-e0e0-4b97-b2f7-4c48f6039f5c"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reliable parsing of the Vapi tool-call payload.\n// This node NEVER throws: it always emits a single item so the workflow\n// can continue to build a 200 response even when the input is malformed.\nconst ZONE = 'America/Chicago';\n\nconst item = $input.first() ? $input.first().json : {};\nlet toolCallId = null;\nlet args = {};\nlet parseError = null;\n\ntry {\n  const toolCall =\n    item &&\n    item.body &&\n    item.body.message &&\n    Array.isArray(item.body.message.toolCalls)\n      ? item.body.message.toolCalls[0]\n      : null;\n\n  if (!toolCall) {\n    parseError = 'Could not find body.message.toolCalls[0] in the request.';\n  } else {\n    toolCallId = toolCall.id != null ? toolCall.id : null;\n    const raw = toolCall.function ? toolCall.function.arguments : undefined;\n    if (raw == null) {\n      parseError = 'Tool call is missing function.arguments.';\n    } else if (typeof raw === 'string') {\n      args = JSON.parse(raw);\n    } else if (typeof raw === 'object') {\n      args = raw;\n    } else {\n      parseError = 'function.arguments has an unexpected type.';\n    }\n  }\n} catch (e) {\n  parseError = 'Failed to parse tool call arguments: ' + e.message;\n}\n\nconst fullName = args.fullName || '';\nconst phone = args.phone || '';\nconst email = args.email || '';\nconst action = String(args.action || '').trim().toLowerCase();\nconst originalDate = args.originalDate || '';\nconst originalTime = args.originalTime || '';\nconst newDate = args.newDate || '';\nconst newTime = args.newTime || '';\n\nconst FORMATS = [\n  'yyyy-MM-dd HH:mm',\n  'yyyy-MM-dd H:mm',\n  'yyyy-MM-dd h:mm a',\n  'yyyy-MM-dd h:mma',\n  'yyyy-MM-dd ha',\n  'yyyy-MM-dd h a',\n  'yyyy-MM-dd h:mm',\n];\n\nfunction parseDateTime(dateStr, timeStr) {\n  if (!dateStr || !timeStr) return null;\n  const input = String(dateStr).trim() + ' ' + String(timeStr).trim();\n  for (let i = 0; i < FORMATS.length; i++) {\n    const parsed = DateTime.fromFormat(input, FORMATS[i], { zone: ZONE });\n    if (parsed.isValid) return parsed;\n  }\n  const iso = DateTime.fromISO(\n    String(dateStr).trim() + 'T' + String(timeStr).trim(),\n    { zone: ZONE }\n  );\n  return iso.isValid ? iso : null;\n}\n\n// Validate action.\nif (!parseError && action !== 'cancel' && action !== 'reschedule') {\n  parseError =\n    'Unknown action \"' + action + '\". Expected \"cancel\" or \"reschedule\".';\n}\n\n// Parse the original appointment datetime (used to find the event).\nlet originalStartISO = null;\nlet searchTimeMin = null;\nlet searchTimeMax = null;\n\nif (!parseError) {\n  const orig = parseDateTime(originalDate, originalTime);\n  if (!orig) {\n    parseError =\n      'Could not understand the original date \"' +\n      originalDate +\n      '\" and time \"' +\n      originalTime +\n      '\".';\n  } else {\n    originalStartISO = orig.toISO();\n    // Search the whole original day so minor time drift still matches.\n    searchTimeMin = orig.startOf('day').toISO();\n    searchTimeMax = orig.endOf('day').toISO();\n  }\n}\n\n// Parse the new datetime only when rescheduling.\nlet newStartISO = null;\nlet newEndISO = null;\n\nif (!parseError && action === 'reschedule') {\n  const next = parseDateTime(newDate, newTime);\n  if (!next) {\n    parseError =\n      'Could not understand the new date \"' +\n      newDate +\n      '\" and time \"' +\n      newTime +\n      '\" for the reschedule.';\n  } else {\n    newStartISO = next.toISO();\n    newEndISO = next.plus({ minutes: 30 }).toISO();\n  }\n}\n\nreturn [\n  {\n    json: {\n      toolCallId: toolCallId,\n      fullName: fullName,\n      phone: phone,\n      email: email,\n      action: action,\n      originalDate: originalDate,\n      originalTime: originalTime,\n      newDate: newDate,\n      newTime: newTime,\n      originalStartISO: originalStartISO,\n      newStartISO: newStartISO,\n      newEndISO: newEndISO,\n      searchTimeMin: searchTimeMin,\n      searchTimeMax: searchTimeMax,\n      parseError: parseError,\n    },\n  },\n];"
+      },
+      "id": "3bc02581-d44c-4fdb-8e77-fb9ea5f76f32",
+      "name": "Parse Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary",
+          "cachedResultName": "Primary"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $json.searchTimeMin }}",
+        "timeMax": "={{ $json.searchTimeMax }}",
+        "options": {
+          "orderBy": "startTime",
+          "query": "={{ $json.fullName }}"
+        }
+      },
+      "id": "ddff18b3-a02b-4f6c-bd9a-8d7ea697a7e9",
+      "name": "Search Calendar",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        448,
+        320
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "BWAxOxFMP79Rf7L9",
+          "name": "Google Calendar OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Match the patient's event by name + original start time.\n// Always emits exactly one item so the workflow can respond in every case.\nconst ZONE = 'America/Chicago';\nconst parsed = $('Parse Request').first().json;\n\n// Collect only real calendar events (ignore empty/error items).\nconst events = $input.all()\n  .map(function (i) { return i.json; })\n  .filter(function (e) { return e && e.id && !e.error; });\n\nlet matchFound = false;\nlet eventId = null;\nlet matchedSummary = null;\nlet matchedDescription = null;\n\nif (!parsed.parseError && parsed.originalStartISO) {\n  const target = DateTime.fromISO(parsed.originalStartISO, { zone: ZONE });\n  const nameLc = String(parsed.fullName || '').trim().toLowerCase();\n\n  for (let i = 0; i < events.length; i++) {\n    const e = events[i];\n    const summ = String(e.summary || '').toLowerCase();\n    const nameMatch = nameLc.length > 0 && summ.indexOf(nameLc) !== -1;\n\n    const startStr = e.start ? (e.start.dateTime || e.start.date) : null;\n    let timeMatch = false;\n    if (startStr) {\n      const est = DateTime.fromISO(String(startStr), { zone: ZONE });\n      if (est.isValid && target.isValid) {\n        timeMatch = Math.abs(est.diff(target, 'minutes').minutes) < 1;\n      }\n    }\n\n    if (nameMatch && timeMatch) {\n      matchFound = true;\n      eventId = e.id;\n      matchedSummary = e.summary || '';\n      matchedDescription = e.description || '';\n      break;\n    }\n  }\n}\n\nlet route = 'none';\nif (matchFound) {\n  if (parsed.action === 'cancel') route = 'cancel';\n  else if (parsed.action === 'reschedule') route = 'reschedule';\n}\n\nreturn [\n  {\n    json: Object.assign({}, parsed, {\n      matchFound: matchFound,\n      eventId: eventId,\n      matchedSummary: matchedSummary,\n      matchedDescription: matchedDescription,\n      route: route,\n    }),\n  },\n];"
+      },
+      "id": "58c3850d-b556-4d26-a90f-9d7abb3760b4",
+      "name": "Find Match",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "cancel",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "cancel"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "reschedule",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "reschedule"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "no-match"
+        }
+      },
+      "id": "929f4534-7c5a-44c4-9ea0-7c1c09fe6121",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        896,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "delete",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary",
+          "cachedResultName": "Primary"
+        },
+        "eventId": "={{ $json.eventId }}",
+        "options": {}
+      },
+      "id": "b78f5b2b-e660-4816-8db4-ff298f252531",
+      "name": "Delete Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        1120,
+        0
+      ],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "BWAxOxFMP79Rf7L9",
+          "name": "Google Calendar OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the exact response format Vapi requires for custom tools.\n// Always returns a single item; the Respond node returns HTTP 200.\nconst p = $('Find Match').first().json;\nconst toolCallId = p.toolCallId != null ? p.toolCallId : null;\nconst io = $input.first() ? $input.first().json : {};\nconst ioError = io && io.error\n  ? (io.error.message ? io.error.message : String(io.error))\n  : null;\n\nlet result;\n\nif (p.parseError) {\n  result = 'Sorry, I could not process that request: ' + p.parseError;\n} else if (!p.matchFound) {\n  result =\n    'No matching appointment was found for ' +\n    (p.fullName || 'that patient') +\n    ' on ' +\n    p.originalDate +\n    ' at ' +\n    p.originalTime +\n    '.';\n} else if (p.action === 'cancel') {\n  if (ioError) {\n    result =\n      'I found the appointment but could not cancel it: ' + ioError;\n  } else {\n    result =\n      'Your appointment on ' +\n      p.originalDate +\n      ' at ' +\n      p.originalTime +\n      ' has been cancelled.';\n  }\n} else {\n  if (ioError) {\n    result =\n      'I found the appointment but could not reschedule it: ' + ioError;\n  } else {\n    result =\n      'Your appointment has been rescheduled from ' +\n      p.originalDate +\n      ' at ' +\n      p.originalTime +\n      ' to ' +\n      p.newDate +\n      ' at ' +\n      p.newTime +\n      '.';\n  }\n}\n\n// Collapse any accidental newlines into a single-line string.\nresult = String(result).replace(/\\s*\\n\\s*/g, ' ').trim();\n\nreturn [{ json: { results: [{ toolCallId: toolCallId, result: result }] } }];"
+      },
+      "id": "8664e9b2-57a8-4f8e-886e-549111d28208",
+      "name": "Build Vapi Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "76e00f07-fc90-4749-bb9c-8add3274feef",
+      "name": "Respond to Vapi",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1568,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1AVURGMoeWzIC5Cdl9GEKA9forVzJizPczdSR-SBZW-I",
+          "mode": "list",
+          "cachedResultName": "Dental Clinic Bookings Log"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1AVURGMoeWzIC5Cdl9GEKA9forVzJizPczdSR-SBZW-I/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $now.toISO() }}",
+            "Action": "={{ $('Find Match').item.json.action === 'cancel' ? 'Cancelled' : 'Rescheduled' }}",
+            "Full Name": "={{ $('Find Match').item.json.fullName }}",
+            "Phone": "={{ $('Find Match').item.json.phone }}",
+            "Email": "={{ $('Find Match').item.json.email }}",
+            "Appointment Date": "={{ $('Find Match').item.json.action === 'reschedule' && $('Find Match').item.json.newDate ? $('Find Match').item.json.newDate : $('Find Match').item.json.originalDate }}",
+            "Appointment Time": "={{ $('Find Match').item.json.action === 'reschedule' && $('Find Match').item.json.newTime ? $('Find Match').item.json.newTime : $('Find Match').item.json.originalTime }}",
+            "Dentist": "={{ (($('Find Match').item.json.matchedDescription || '').match(/Dentist: (.*)/) || [])[1] || '' }}",
+            "Reason": "={{ ($('Find Match').item.json.matchedSummary || '').split(' - ').slice(1).join(' - ') }}",
+            "Insurance": "={{ (($('Find Match').item.json.matchedDescription || '').match(/Insurance: (.*)/) || [])[1] || '' }}",
+            "Notes": "={{ (($('Find Match').item.json.matchedDescription || '').match(/Notes: (.*)/) || [])[1] || '' }}"
+          },
+          "schema": [
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Action",
+              "displayName": "Action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Full Name",
+              "displayName": "Full Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Phone",
+              "displayName": "Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Appointment Date",
+              "displayName": "Appointment Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Appointment Time",
+              "displayName": "Appointment Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Dentist",
+              "displayName": "Dentist",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Insurance",
+              "displayName": "Insurance",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Notes",
+              "displayName": "Notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "20aaca82-b724-4959-ab5d-e327c90b2dc4",
+      "name": "Log Change to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1344,
+        384
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "pPYFEyP3Sn3dmvFW",
+          "name": "Google Sheets OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "sendTo": "komalsharafat0@gmail.com",
+        "subject": "Booking Change Alert - Bright Smile Dental",
+        "emailType": "text",
+        "message": "=A booking change has been processed.\n\nAction: {{ $('Find Match').item.json.action === 'cancel' ? 'Cancelled' : 'Rescheduled' }}\nName: {{ $('Find Match').item.json.fullName }}\nPhone: {{ $('Find Match').item.json.phone }}\nEmail: {{ $('Find Match').item.json.email }}\n\nOriginal Date: {{ $('Find Match').item.json.originalDate }}\nOriginal Time: {{ $('Find Match').item.json.originalTime }}\n{{ $('Find Match').item.json.action === 'reschedule' ? 'New Date: ' + $('Find Match').item.json.newDate + '\\nNew Time: ' + $('Find Match').item.json.newTime : '' }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "98b3fa1f-a259-4701-8489-7d00fe10ca04",
+      "name": "Notify Staff",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1344,
+        576
+      ],
+      "webhookId": "4aff8abb-31ed-4313-8803-dc61af2290f3",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "43hRv4tS1yextLyn",
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary",
+          "cachedResultName": "Primary"
+        },
+        "eventId": "={{ $json.eventId }}",
+        "updateFields": {
+          "description": "={{ $json.matchedDescription }}",
+          "end": "={{ $json.newEndISO }}",
+          "start": "={{ $json.newStartISO }}",
+          "summary": "={{ $json.matchedSummary }}"
+        }
+      },
+      "id": "dc9d8c50-42bc-430e-a554-d591168c77a0",
+      "name": "Update Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        1120,
+        368
+      ],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "BWAxOxFMP79Rf7L9",
+          "name": "Google Calendar OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Vapi Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Request": {
+      "main": [
+        [
+          {
+            "node": "Search Calendar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Calendar": {
+      "main": [
+        [
+          {
+            "node": "Find Match",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Match": {
+      "main": [
+        [
+          {
+            "node": "Route by Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [
+          {
+            "node": "Delete Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Vapi Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Event": {
+      "main": [
+        [
+          {
+            "node": "Build Vapi Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Change to Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Staff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Vapi Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Vapi",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Event": {
+      "main": [
+        [
+          {
+            "node": "Build Vapi Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Change to Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Staff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "America/Chicago"
+  },
+  "versionId": "0464ebbd-2bf1-4998-9da2-284e3ef2cbd2",
+  "meta": {
+    "instanceId": "1ba27d8abce3042baa7a5796e83ad6f8866a560f3684f17593dd32f3e2dc1386"
+  },
+  "nodeGroups": [],
+  "id": "E4nKmm4rkxs5gdjH",
+  "tags": []
+}

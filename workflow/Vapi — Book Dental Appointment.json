@@ -1,0 +1,376 @@
+{
+  "name": "Vapi — Book Dental Appointment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi-book-appointment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "5b41eca9-ee0c-4d78-b485-64d3a0ff1cac",
+      "name": "Vapi Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        288
+      ],
+      "webhookId": "43c5c350-85ae-487c-88bd-3a18078f2365"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reliable parsing of the Vapi tool-call payload.\n// This node NEVER throws: it always emits a single item so the workflow\n// can continue to build a 200 response even when the input is malformed.\nconst ZONE = 'America/Chicago';\n\nconst item = $input.first() ? $input.first().json : {};\nlet toolCallId = null;\nlet args = {};\nlet parseError = null;\n\ntry {\n  const toolCall =\n    item &&\n    item.body &&\n    item.body.message &&\n    Array.isArray(item.body.message.toolCalls)\n      ? item.body.message.toolCalls[0]\n      : null;\n\n  if (!toolCall) {\n    parseError = 'Could not find body.message.toolCalls[0] in the request.';\n  } else {\n    toolCallId = toolCall.id != null ? toolCall.id : null;\n    const raw = toolCall.function ? toolCall.function.arguments : undefined;\n    if (raw == null) {\n      parseError = 'Tool call is missing function.arguments.';\n    } else if (typeof raw === 'string') {\n      args = JSON.parse(raw);\n    } else if (typeof raw === 'object') {\n      args = raw;\n    } else {\n      parseError = 'function.arguments has an unexpected type.';\n    }\n  }\n} catch (e) {\n  parseError = 'Failed to parse tool call arguments: ' + e.message;\n}\n\nconst fullName = args.fullName || '';\nconst phone = args.phone || '';\nconst email = args.email || '';\nconst reasonForVisit = args.reasonForVisit || '';\nconst preferredDentist = args.preferredDentist || '';\nconst date = args.date || '';\nconst time = args.time || '';\nconst insuranceProvider = args.insuranceProvider || '';\nconst notes = args.notes || '';\n\n// Build the start/end datetimes (30-minute duration).\nlet startISO = null;\nlet endISO = null;\n\nif (!parseError) {\n  if (!date || !time) {\n    parseError = 'Missing date or time in booking details.';\n  } else {\n    const input = String(date).trim() + ' ' + String(time).trim();\n    const formats = [\n      'yyyy-MM-dd HH:mm',\n      'yyyy-MM-dd H:mm',\n      'yyyy-MM-dd h:mm a',\n      'yyyy-MM-dd h:mma',\n      'yyyy-MM-dd ha',\n      'yyyy-MM-dd h a',\n      'yyyy-MM-dd h:mm',\n    ];\n    let dt = null;\n    for (let i = 0; i < formats.length; i++) {\n      const parsed = DateTime.fromFormat(input, formats[i], { zone: ZONE });\n      if (parsed.isValid) {\n        dt = parsed;\n        break;\n      }\n    }\n    if (!dt || !dt.isValid) {\n      // Last resort: try ISO combination.\n      const iso = DateTime.fromISO(\n        String(date).trim() + 'T' + String(time).trim(),\n        { zone: ZONE }\n      );\n      if (iso.isValid) dt = iso;\n    }\n    if (!dt || !dt.isValid) {\n      parseError =\n        'Could not understand date \"' + date + '\" and time \"' + time + '\".';\n    } else {\n      startISO = dt.toISO();\n      endISO = dt.plus({ minutes: 30 }).toISO();\n    }\n  }\n}\n\nconst title = (fullName + ' - ' + reasonForVisit).trim();\nconst description =\n  'Phone: ' + phone + '\\n' +\n  'Email: ' + email + '\\n' +\n  'Dentist: ' + preferredDentist + '\\n' +\n  'Insurance: ' + insuranceProvider + '\\n' +\n  'Notes: ' + notes;\n\nreturn [\n  {\n    json: {\n      toolCallId: toolCallId,\n      fullName: fullName,\n      phone: phone,\n      email: email,\n      reasonForVisit: reasonForVisit,\n      preferredDentist: preferredDentist,\n      date: date,\n      time: time,\n      insuranceProvider: insuranceProvider,\n      notes: notes,\n      startISO: startISO,\n      endISO: endISO,\n      title: title,\n      description: description,\n      parseError: parseError,\n    },\n  },\n];"
+      },
+      "id": "63ef91d7-6791-4fd2-a322-f75b047a53fb",
+      "name": "Parse Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary",
+          "cachedResultName": "Primary"
+        },
+        "start": "={{ $json.startISO }}",
+        "end": "={{ $json.endISO }}",
+        "additionalFields": {
+          "description": "={{ $json.description }}",
+          "summary": "={{ $json.title }}"
+        }
+      },
+      "id": "a0d0ae8b-ea22-4063-8fb1-034b6e3829bc",
+      "name": "Create Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        448,
+        288
+      ],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "BWAxOxFMP79Rf7L9",
+          "name": "Google Calendar OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the exact response format Vapi requires for custom tools.\n// Always returns a single item; the Respond node returns HTTP 200.\nconst parsed = $('Parse Booking').first().json;\nconst cal = $input.first() ? $input.first().json : {};\nconst toolCallId = parsed.toolCallId != null ? parsed.toolCallId : null;\n\nlet entry;\n\nif (parsed.parseError) {\n  entry = { toolCallId: toolCallId, error: parsed.parseError };\n} else if (cal && cal.error) {\n  const msg =\n    cal.error && cal.error.message ? cal.error.message : String(cal.error);\n  entry = {\n    toolCallId: toolCallId,\n    error: 'Failed to create calendar event: ' + msg,\n  };\n} else if (!cal || !cal.id) {\n  entry = {\n    toolCallId: toolCallId,\n    error: 'Failed to create calendar event (no event ID returned).',\n  };\n} else {\n  entry = {\n    toolCallId: toolCallId,\n    result:\n      'Booked! ' +\n      parsed.fullName +\n      ' is confirmed for ' +\n      parsed.date +\n      ' at ' +\n      parsed.time +\n      ' with ' +\n      parsed.preferredDentist +\n      '.',\n  };\n}\n\nreturn [{ json: { results: [entry] } }];"
+      },
+      "id": "2521739b-d1a2-45e2-9081-0a1ba02cddab",
+      "name": "Build Vapi Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "65a90b97-a2c8-478d-964f-acdd9b2a9277",
+      "name": "Respond to Vapi",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Parse Booking').item.json.email }}",
+        "subject": "Your Appointment is Confirmed - Bright Smile Dental",
+        "emailType": "text",
+        "message": "=Hi {{ $('Parse Booking').item.json.fullName }},\n\nYour appointment is confirmed!\n\nDate: {{ $('Parse Booking').item.json.date }}\nTime: {{ $('Parse Booking').item.json.time }}\nDentist: {{ $('Parse Booking').item.json.preferredDentist }}\nReason: {{ $('Parse Booking').item.json.reasonForVisit }}\n\nPlease arrive 10 minutes early. If you need to cancel or reschedule, please give us at least 24 hours' notice to avoid a $25 fee.\n\nSee you soon!\nBright Smile Dental\n123 Main Street, Springfield, IL 62701\n(217) 555-0142",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "64fb6724-9190-496c-9900-21c603d3ad0a",
+      "name": "Send Confirmation Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        192
+      ],
+      "webhookId": "277b2010-d837-498c-9ffa-25e365c07f88",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "43hRv4tS1yextLyn",
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1AVURGMoeWzIC5Cdl9GEKA9forVzJizPczdSR-SBZW-I",
+          "mode": "list"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1AVURGMoeWzIC5Cdl9GEKA9forVzJizPczdSR-SBZW-I/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $now.toISO() }}",
+            "Action": "Booked",
+            "Full Name": "={{ $('Parse Booking').item.json.fullName }}",
+            "Phone": "={{ $('Parse Booking').item.json.phone }}",
+            "Email": "={{ $('Parse Booking').item.json.email }}",
+            "Appointment Date": "={{ $('Parse Booking').item.json.date }}",
+            "Appointment Time": "={{ $('Parse Booking').item.json.time }}",
+            "Dentist": "={{ $('Parse Booking').item.json.preferredDentist }}",
+            "Reason": "={{ $('Parse Booking').item.json.reasonForVisit }}",
+            "Insurance": "={{ $('Parse Booking').item.json.insuranceProvider }}",
+            "Notes": "={{ $('Parse Booking').item.json.notes }}"
+          },
+          "schema": [
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Action",
+              "displayName": "Action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Full Name",
+              "displayName": "Full Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Phone",
+              "displayName": "Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Appointment Date",
+              "displayName": "Appointment Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Appointment Time",
+              "displayName": "Appointment Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Dentist",
+              "displayName": "Dentist",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Insurance",
+              "displayName": "Insurance",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Notes",
+              "displayName": "Notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "dc24d5db-b763-4d2a-8df0-197d2e4dce05",
+      "name": "Log Booking to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        672,
+        384
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "pPYFEyP3Sn3dmvFW",
+          "name": "Google Sheets OAuth2 API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "sendTo": "clinic@example.com",
+        "subject": "New Booking Alert - Bright Smile Dental",
+        "emailType": "text",
+        "message": "=A new appointment has been booked.\n\nName: {{ $('Parse Booking').item.json.fullName }}\nPhone: {{ $('Parse Booking').item.json.phone }}\nEmail: {{ $('Parse Booking').item.json.email }}\nDate: {{ $('Parse Booking').item.json.date }}\nTime: {{ $('Parse Booking').item.json.time }}\nDentist: {{ $('Parse Booking').item.json.preferredDentist }}\nReason: {{ $('Parse Booking').item.json.reasonForVisit }}\nInsurance: {{ $('Parse Booking').item.json.insuranceProvider }}\nNotes: {{ $('Parse Booking').item.json.notes }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1ecd388-59d8-437b-a7d0-531b6624ac82",
+      "name": "Notify Staff",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        576
+      ],
+      "webhookId": "62ac943d-f747-43ac-97b7-6bde82ad1e0e",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "43hRv4tS1yextLyn",
+          "name": "Gmail account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Vapi Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Booking": {
+      "main": [
+        [
+          {
+            "node": "Create Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Build Vapi Response",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Confirmation Email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Booking to Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Staff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Vapi Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Vapi",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "America/Chicago"
+  },
+  "versionId": "44e6b52b-a61e-47ae-8d4b-93e9f18a1c69",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "1ba27d8abce3042baa7a5796e83ad6f8866a560f3684f17593dd32f3e2dc1386"
+  },
+  "nodeGroups": [],
+  "id": "VtUEUueXo9VfRWQs",
+  "tags": []
+}
